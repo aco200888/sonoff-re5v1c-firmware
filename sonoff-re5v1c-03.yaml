@@ -1,0 +1,393 @@
+# ============================================================
+# SONOFF RE5V1C - FINAL v9 PRODUCTION FIRMWARE
+# ESP8266 / ESPHome 2025.12.5
+# ============================================================
+# FIXES vs v7:
+# - [CRITICAL] restore_from_flash: true dodano → relay_last_state
+#              se sada stvarno čuva u flash (preživljava power loss)
+# - [SIGNIFICANT] LED interval delay overlap → zamijenjeno toggle
+#                 bool pristupom, bez delay-a unutar intervala
+# - [SIGNIFICANT] led_factory_reset postavlja led_state_mode = 3
+#                 da spriječi interval interference tokom reset blink-a
+# - [MINOR] preferences flash_write_interval: 5s vraćen
+# CHANGES vs v8:
+# - on_client_connected uklonjen → Homey desired state override
+#   pobjeđuje svaki publish, blok nije imao efekta
+# - relay_light → relay (univerzalni ID, nije specifičan za light)
+# ============================================================
+
+substitutions:
+  dev_name: sonoff-re5v1c-03
+  dev_friendly: "Sonoff RE5V1C 03"
+  device_id_suffix: "03"
+  button_pin: GPIO0
+  relay_pin: GPIO12
+  led_pin: GPIO13
+
+# ============================================================
+# CORE
+# ============================================================
+esphome:
+  name: ${dev_name}
+  friendly_name: ${dev_friendly}
+
+  on_boot:
+    priority: -100
+    then:
+      - delay: 2s
+      - lambda: 'id(boot_ready) = false;'
+      - delay: 3000ms
+      - lambda: 'id(boot_ready) = true;'
+
+      - if:
+          condition:
+            lambda: 'return id(boot_ready) && id(relay_last_state);'
+          then:
+            - light.turn_on:
+                id: relay
+          else:
+            - light.turn_off:
+                id: relay
+
+      # boot LED state decision
+      - if:
+          condition:
+            wifi.connected:
+          then:
+            - delay: 100ms
+            - script.execute: led_connected
+          else:
+            - script.execute: led_ap_mode
+
+# ============================================================
+# ESP8266
+# FIX: restore_from_flash: true je obavezno da bi globals sa
+# restore_value: true preživjeli power cycle. Bez ovoga RTC
+# memorija se briše pri nestanku struje.
+# ============================================================
+esp8266:
+  board: esp01_1m
+  # VAŽNO: restore_from_flash: true je obavezno za relay_last_state persistence.
+  # ⚠️ PRVI OTA upload na novi uređaj (ili novi firmware format) BRIŠE flash
+  # i uređaj traži WiFi ponovo — ovo je normalno i dešava se samo jednom.
+  # Svaki naredni OTA upload NE briše WiFi niti stanje releja.
+  restore_from_flash: true
+
+# ============================================================
+# PREFERENCES
+# ============================================================
+preferences:
+  flash_write_interval: 5s
+
+# ============================================================
+# LOGGING
+# ============================================================
+logger:
+  level: DEBUG
+  baud_rate: 0
+
+# ============================================================
+# API (HOMEY)
+# ============================================================
+api:
+  reboot_timeout: 0s
+  password: "RE5V1C-migtiJ"
+
+# ============================================================
+# OTA
+# ============================================================
+ota:
+  - platform: esphome
+    password: "RE5V1C-OTA-migtiJ"
+
+# ============================================================
+# WIFI
+# ============================================================
+wifi:
+  power_save_mode: none
+  min_auth_mode: WPA2
+  reboot_timeout: 0s
+
+  ap:
+    ssid: "Sonoff-Recovery-03"
+    password: ""
+
+  on_connect:
+    then:
+      - if:
+          condition:
+            lambda: 'return id(boot_ready);'
+          then:
+            - script.execute: led_connected
+
+  on_disconnect:
+    then:
+      - if:
+          condition:
+            lambda: 'return id(boot_ready);'
+          then:
+            - script.execute: led_ap_mode
+
+captive_portal:
+web_server:
+  port: 80
+
+# ============================================================
+# OUTPUTS
+# ============================================================
+output:
+  - platform: gpio
+    pin: ${relay_pin}
+    id: relay_out
+
+  - platform: gpio
+    pin: ${led_pin}
+    id: led_out
+    inverted: true
+
+# ============================================================
+# RELAY
+# ============================================================
+light:
+  - platform: binary
+    id: relay
+    name: "Relay"
+    output: relay_out
+    icon: "mdi:lightbulb"
+    restore_mode: RESTORE_DEFAULT_OFF
+
+    on_turn_on:
+      then:
+        - lambda: 'id(relay_last_state) = true;'
+
+    on_turn_off:
+      then:
+        - lambda: 'id(relay_last_state) = false;'
+
+# ============================================================
+# GLOBALS
+# ============================================================
+globals:
+  # LED state machine:
+  # 0 = connected (steady ON)
+  # 1 = connecting (fast blink 100ms/100ms)
+  # 2 = AP mode (slow blink 800ms/800ms)
+  # 3 = reserved / neutral (interval ne radi ništa — koristi
+  #     led_factory_reset script za direktnu kontrolu LED-a)
+  - id: led_state_mode
+    type: int
+    restore_value: false
+    initial_value: "1"
+
+  # Persistentno stanje releja — čuva se u flash (restore_from_flash: true)
+  - id: relay_last_state
+    type: bool
+    restore_value: true
+    initial_value: "false"
+
+  - id: boot_ready
+    type: bool
+    restore_value: false
+    initial_value: "false"
+
+  # Toggle bool za LED fast blink interval (bez delay-a unutar intervala)
+  - id: led_fast_toggle
+    type: bool
+    restore_value: false
+    initial_value: "false"
+
+  # Toggle bool za LED slow blink interval
+  - id: led_slow_toggle
+    type: bool
+    restore_value: false
+    initial_value: "false"
+
+# ============================================================
+# BUTTON
+# ============================================================
+binary_sensor:
+  - platform: gpio
+    id: physical_button
+    pin:
+      number: ${button_pin}
+      mode: INPUT_PULLUP
+      inverted: true
+    internal: true
+
+    # SHORT PRESS
+    on_click:
+      min_length: 50ms
+      max_length: 700ms
+      then:
+        - light.toggle: relay
+
+    # LONG PRESS (FACTORY RESET ONLY)
+    on_multi_click:
+      - timing:
+          - ON for at least 5s
+          - OFF for at least 100ms
+        then:
+          - script.execute: led_factory_reset
+          - delay: 500ms
+          - logger.log: "FACTORY RESET triggered"
+          - button.press: factory_reset_btn
+
+# ============================================================
+# FACTORY RESET BUTTON (internal)
+# ============================================================
+button:
+  - platform: factory_reset
+    id: factory_reset_btn
+    internal: true
+
+# ============================================================
+# LED STATE SCRIPTS
+# ============================================================
+script:
+
+  # 🟢 CONNECTED → LED ON (stalno)
+  - id: led_connected
+    mode: restart
+    then:
+      - lambda: 'id(led_state_mode) = 0;'
+      - output.turn_on: led_out
+
+  # 🟡 CONNECTING → fast blink (interval toggle)
+  - id: led_connecting
+    mode: restart
+    then:
+      - lambda: 'id(led_state_mode) = 1;'
+
+  # 🔴 AP MODE → slow blink (interval toggle)
+  - id: led_ap_mode
+    mode: restart
+    then:
+      - lambda: 'id(led_state_mode) = 2;'
+
+  # FACTORY RESET INDICATION
+  # FIX: postavlja led_state_mode = 3 da spriječi interval
+  # interference tokom blink sekvence.
+  - id: led_factory_reset
+    mode: restart
+    then:
+      - lambda: 'id(led_state_mode) = 3;'
+      - output.turn_off: led_out
+      - repeat:
+          count: 3
+          then:
+            - output.turn_on: led_out
+            - delay: 150ms
+            - output.turn_off: led_out
+            - delay: 150ms
+      - delay: 300ms
+      - repeat:
+          count: 3
+          then:
+            - output.turn_on: led_out
+            - delay: 150ms
+            - output.turn_off: led_out
+            - delay: 150ms
+
+# ============================================================
+# LED CONTROL INTERVALS
+# FIX: uklonjen delay unutar intervala. Koristi se toggle bool
+# pristup — svaki interval fire samo toggleuje LED, nema
+# blokirajućih delay-a koji bi uzrokovali overlap.
+# ============================================================
+interval:
+
+  # FAST BLINK za CONNECTING MODE
+  # 200ms interval × toggle = efektivno 100ms ON / 100ms OFF
+  - interval: 200ms
+    then:
+      - if:
+          condition:
+            lambda: 'return id(led_state_mode) == 1;'
+          then:
+            - lambda: |-
+                id(led_fast_toggle) = !id(led_fast_toggle);
+                if (id(led_fast_toggle)) {
+                  id(led_out).turn_on();
+                } else {
+                  id(led_out).turn_off();
+                }
+
+  # SLOW BLINK za AP MODE
+  # 800ms interval × toggle = efektivno 800ms ON / 800ms OFF
+  - interval: 800ms
+    then:
+      - if:
+          condition:
+            lambda: 'return id(led_state_mode) == 2;'
+          then:
+            - lambda: |-
+                id(led_slow_toggle) = !id(led_slow_toggle);
+                if (id(led_slow_toggle)) {
+                  id(led_out).turn_on();
+                } else {
+                  id(led_out).turn_off();
+                }
+
+# ============================================================
+# MONITORING (HOMEY)
+# ============================================================
+sensor:
+  - platform: wifi_signal
+    name: "WiFi RSSI"
+    update_interval: 60s
+    device_class: signal_strength
+    unit_of_measurement: "dBm"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: uptime
+    name: "Uptime"
+    id: uptime_sec
+    update_interval: 60s
+    device_class: duration
+    unit_of_measurement: "s"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+text_sensor:
+  - platform: template
+    name: "IP Address"
+    id: ip_addr
+    icon: "mdi:ip-network"
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: |-
+      return {WiFi.localIP().toString().c_str()};
+
+  - platform: template
+    name: "Current SSID"
+    id: current_ssid
+    icon: "mdi:wifi"
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: |-
+      return {WiFi.SSID().c_str()};
+
+  - platform: template
+    name: "Uptime Human"
+    id: uptime_human
+    icon: "mdi:clock-outline"
+    update_interval: 60s
+    entity_category: diagnostic
+    lambda: |-
+      if (isnan(id(uptime_sec).state)) {
+        return {"starting..."};
+      }
+      int seconds = (int)id(uptime_sec).state;
+      int days = seconds / 86400;
+      seconds %= 86400;
+      int hours = seconds / 3600;
+      seconds %= 3600;
+      int minutes = seconds / 60;
+      char buf[32];
+      sprintf(buf, "%dd %02dh %02dm", days, hours, minutes);
+      return {buf};
+
+# ============================================================
+# END OF FIRMWARE v9
+# ============================================================
