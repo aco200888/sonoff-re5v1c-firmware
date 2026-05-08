@@ -1,0 +1,8 @@
+# ESPHome secrets - NEVER commit!
+secrets.yaml
+secrets.local.yaml
+
+# ESPHome build artifacts
+.esphome/
+build/
+*.bin
