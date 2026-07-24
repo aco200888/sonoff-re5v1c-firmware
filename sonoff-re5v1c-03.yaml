@@ -1,19 +1,37 @@
 # ============================================================
-# SONOFF RE5V1C - FINAL v9 PRODUCTION FIRMWARE
-# ESP8266 / ESPHome 2025.12.5
+# SONOFF RE5V1C - v10.1 PRODUCTION FIRMWARE
+# ESP8266 / ESPHome 2026.3.1+ / Python 3.13.13
+# Homey integracija: "ESPHome Controller" app (Uğur Benek)
+# Driver: Switch
 # ============================================================
-# FIXES vs v7:
-# - [CRITICAL] restore_from_flash: true dodano → relay_last_state
-#              se sada stvarno čuva u flash (preživljava power loss)
-# - [SIGNIFICANT] LED interval delay overlap → zamijenjeno toggle
-#                 bool pristupom, bez delay-a unutar intervala
-# - [SIGNIFICANT] led_factory_reset postavlja led_state_mode = 3
-#                 da spriječi interval interference tokom reset blink-a
-# - [MINOR] preferences flash_write_interval: 5s vraćen
-# CHANGES vs v8:
-# - on_client_connected uklonjen → Homey desired state override
-#   pobjeđuje svaki publish, blok nije imao efekta
-# - relay_light → relay (univerzalni ID, nije specifičan za light)
+# CHANGES vs v9:
+# - [CRITICAL] API password → API encryption key (Noise protocol)
+#              razlog 1: password je potpuno uklonjen iz ESPHome 2026.1.0+
+#              razlog 2: stari Homey "ESPhome" (Baldhor) app je out-of-support
+#                       i ne radi sa ESPHome 2025.10+. Migracija na
+#                       "ESPHome Controller" (Uğur Benek) koji je aktivno
+#                       održavan i zahtijeva encryption key.
+# - [CRITICAL] Dodan WIFI_PHY_MODE_11G force u on_boot priority 300
+#              fix za poznat ESP8266 + encryption + 802.11n/ax bug
+#              (github.com/esp8266/Arduino/issues/7965). Bez ovog
+#              workaround-a, encryption aktiviran na modernim WiFi 6
+#              ruterima može uzrokovati intermittent connectivity ili
+#              potpuni gubitak SSID detekcije.
+# - [REFACTOR] relay komponenta: light.binary → switch.gpio (isto kao
+#              na 01, univerzalniji pristup, nije specifičan za light)
+# - [DOCS] Header komentari ažurirani; OTA password ostaje (nije deprecated)
+#
+# MIGRATION NOTE — kad flashuješ ovu verziju preko OTA:
+#   1. OTA password je isti kao u v9, OTA upload prolazi normalno
+#   2. Nakon reboot-a, uređaj odbija staru pass autentifikaciju
+#   3. U Homey-ju ukloni stari device (Baldhor app) i dodaj kao novi
+#      preko "ESPHome Controller" → Switch driver, sa encryption key-om
+#
+# DEPENDENCIES:
+#   secrets.yaml mora postojati u istom direktorijumu (ili parent dir)
+#   sa key-evima:
+#     - api_encryption_key_re5v1c_03
+#     - ota_password_re5v1c
 # ============================================================
 
 substitutions:
@@ -32,45 +50,55 @@ esphome:
   friendly_name: ${dev_friendly}
 
   on_boot:
-    priority: -100
-    then:
-      - delay: 2s
-      - lambda: 'id(boot_ready) = false;'
-      - delay: 3000ms
-      - lambda: 'id(boot_ready) = true;'
+    # ----------------------------------------------------------
+    # PRIORITY 300 — prije WiFi inicijalizacije
+    # FIX: ESP8266 + encryption + moderni AP-ovi (WiFi 6/AX/N) imaju
+    # poznat intermittent connectivity problem. Force-iranje 802.11g
+    # moda rješava ovo definitivno bez gubitka stabilnosti
+    # (RE5V1C ne treba 11n throughput).
+    # ----------------------------------------------------------
+    - priority: 300
+      then:
+        - lambda: |-
+            WiFi.setPhyMode(WIFI_PHY_MODE_11G);
 
-      - if:
-          condition:
-            lambda: 'return id(boot_ready) && id(relay_last_state);'
-          then:
-            - light.turn_on:
-                id: relay
-          else:
-            - light.turn_off:
-                id: relay
+    # ----------------------------------------------------------
+    # PRIORITY -100 — postojeća boot logika (poslije WiFi/API init)
+    # ----------------------------------------------------------
+    - priority: -100
+      then:
+        - delay: 2s
+        - lambda: 'id(boot_ready) = false;'
+        - delay: 3000ms
+        - lambda: 'id(boot_ready) = true;'
 
-      # boot LED state decision
-      - if:
-          condition:
-            wifi.connected:
-          then:
-            - delay: 100ms
-            - script.execute: led_connected
-          else:
-            - script.execute: led_ap_mode
+        - if:
+            condition:
+              lambda: 'return id(boot_ready) && id(relay_last_state);'
+            then:
+              - switch.turn_on: relay
+            else:
+              - switch.turn_off: relay
+
+        # boot LED state decision
+        - if:
+            condition:
+              wifi.connected:
+            then:
+              - delay: 100ms
+              - script.execute: led_connected
+            else:
+              - script.execute: led_ap_mode
 
 # ============================================================
 # ESP8266
-# FIX: restore_from_flash: true je obavezno da bi globals sa
-# restore_value: true preživjeli power cycle. Bez ovoga RTC
-# memorija se briše pri nestanku struje.
 # ============================================================
 esp8266:
   board: esp01_1m
-  # VAŽNO: restore_from_flash: true je obavezno za relay_last_state persistence.
-  # ⚠️ PRVI OTA upload na novi uređaj (ili novi firmware format) BRIŠE flash
+  # restore_from_flash: true je obavezno za relay_last_state persistence.
+  # ⚠️ PRVI OTA upload iz v9 → v10.x BRIŠE flash zbog promjene API auth-a
   # i uređaj traži WiFi ponovo — ovo je normalno i dešava se samo jednom.
-  # Svaki naredni OTA upload NE briše WiFi niti stanje releja.
+  # Svaki naredni OTA upload (v10.x → v10.x) NE briše WiFi niti stanje releja.
   restore_from_flash: true
 
 # ============================================================
@@ -87,24 +115,31 @@ logger:
   baud_rate: 0
 
 # ============================================================
-# API (HOMEY)
+# API (HOMEY ESPHome Controller — encryption key obavezan)
 # ============================================================
 api:
   reboot_timeout: 0s
-  password: "RE5V1C-migtiJ"
+  encryption:
+    # Key se učitava iz secrets.yaml (per-device, jedinstven)
+    # Generisanje novog key-a:
+    #   Linux/Mac/WSL: openssl rand -base64 32
+    #   Online:        https://esphome.io/components/api/
+    # Isti key unesi u Homey "ESPHome Controller" app prilikom
+    # dodavanja uređaja (Switch driver).
+    key: !secret api_encryption_key_re5v1c_03
 
 # ============================================================
-# OTA
+# OTA (password ostaje, OTA password NIJE deprecated)
 # ============================================================
 ota:
   - platform: esphome
-    password: "RE5V1C-OTA-migtiJ"
+    password: !secret ota_password_re5v1c
 
 # ============================================================
 # WIFI
 # ============================================================
 wifi:
-  power_save_mode: none
+  power_save_mode: NONE
   min_auth_mode: WPA2
   reboot_timeout: 0s
 
@@ -137,10 +172,6 @@ web_server:
 # ============================================================
 output:
   - platform: gpio
-    pin: ${relay_pin}
-    id: relay_out
-
-  - platform: gpio
     pin: ${led_pin}
     id: led_out
     inverted: true
@@ -148,18 +179,17 @@ output:
 # ============================================================
 # RELAY
 # ============================================================
-light:
-  - platform: binary
+switch:
+  - platform: gpio
     id: relay
     name: "Relay"
-    output: relay_out
-    icon: "mdi:lightbulb"
+    pin: ${relay_pin}
+    device_class: switch
+    icon: "mdi:fan"
     restore_mode: RESTORE_DEFAULT_OFF
-
     on_turn_on:
       then:
         - lambda: 'id(relay_last_state) = true;'
-
     on_turn_off:
       then:
         - lambda: 'id(relay_last_state) = false;'
@@ -219,7 +249,7 @@ binary_sensor:
       min_length: 50ms
       max_length: 700ms
       then:
-        - light.toggle: relay
+        - switch.toggle: relay
 
     # LONG PRESS (FACTORY RESET ONLY)
     on_multi_click:
@@ -265,8 +295,8 @@ script:
       - lambda: 'id(led_state_mode) = 2;'
 
   # FACTORY RESET INDICATION
-  # FIX: postavlja led_state_mode = 3 da spriječi interval
-  # interference tokom blink sekvence.
+  # Postavlja led_state_mode = 3 da spriječi interval interference
+  # tokom blink sekvence.
   - id: led_factory_reset
     mode: restart
     then:
@@ -290,9 +320,8 @@ script:
 
 # ============================================================
 # LED CONTROL INTERVALS
-# FIX: uklonjen delay unutar intervala. Koristi se toggle bool
-# pristup — svaki interval fire samo toggleuje LED, nema
-# blokirajućih delay-a koji bi uzrokovali overlap.
+# Toggle bool pristup — svaki interval fire samo toggleuje LED,
+# nema blokirajućih delay-a koji bi uzrokovali overlap.
 # ============================================================
 interval:
 
@@ -350,23 +379,13 @@ sensor:
     entity_category: diagnostic
 
 text_sensor:
-  - platform: template
-    name: "IP Address"
-    id: ip_addr
-    icon: "mdi:ip-network"
-    entity_category: diagnostic
-    update_interval: 60s
-    lambda: |-
-      return {WiFi.localIP().toString().c_str()};
-
-  - platform: template
-    name: "Current SSID"
-    id: current_ssid
-    icon: "mdi:wifi"
-    entity_category: diagnostic
-    update_interval: 60s
-    lambda: |-
-      return {WiFi.SSID().c_str()};
+  - platform: wifi_info
+    ip_address:
+      name: "IP Address"
+      entity_category: diagnostic
+    ssid:
+      name: "Current SSID"
+      entity_category: diagnostic
 
   - platform: template
     name: "Uptime Human"
@@ -389,5 +408,5 @@ text_sensor:
       return {buf};
 
 # ============================================================
-# END OF FIRMWARE v9
+# END OF FIRMWARE v10.1
 # ============================================================

@@ -50,10 +50,12 @@ driver pokriva sve sto treba.
 
 ## Test environment
 
-- ESPHome: **2026.3.1 stable**
+- ESPHome: **2026.4.5** (build mašina; config pisan protiv 2026.3.1+ baseline-a)
 - Python: **3.13.13** (zvanicno podrzan; Python 3.14 eksplicitno zabranjen u ESPHome 2025.10)
 - Homey app: **ESPHome Controller** (Ugur Benek), driver: **Switch**
-- Test uredjaj: jedan Sonoff RE5V1C (ostali ostaju na v9 dok ovaj test ne potvrdi stabilnost)
+- Status (2026-07-24): **migracija zavrsena na sva tri uredjaja** (01, 02, 03) — v10.1
+  potvrdjen i validan config za sve, OTA upload uspjesan na 02 i 03, svi vidjeni
+  u Homey-ju preko ESPHome Controller-a sa Noise encryption-om aktivnim.
 
 ## Project file structure
 
@@ -61,7 +63,8 @@ driver pokriva sve sto treba.
 esphome-projects/
 ├── secrets.yaml                  ← SVI secret-ovi za sve uredjaje
 ├── sonoff-re5v1c-01.yaml         ← v10.1 firmware
-├── sonoff-re5v1c-02.yaml         ← buduci uredjaji
+├── sonoff-re5v1c-02.yaml         ← v10.1 firmware
+├── sonoff-re5v1c-03.yaml         ← v10.1 firmware
 ├── apc-ups-01.yaml
 ├── .gitignore                    ← iskljucuje secrets.yaml
 └── RE5V1C-decisions.md           ← ovaj dokument
@@ -148,18 +151,26 @@ vrijednostima da kolaboratori znaju strukturu.
 ## Migration plan: v9 → v10.1
 
 1. Generisi encryption key (`openssl rand -base64 32`) i ubaci u `secrets.yaml`
-   pod `api_encryption_key_re5v1c_01`
+   pod `api_encryption_key_re5v1c_0N`
 2. Ubaci OTA password u `secrets.yaml` pod `ota_password_re5v1c`
    (isti kao u v9 firmveru — `RE5V1C-OTA-migtiJ`)
 3. Provjeri da `.gitignore` iskljucuje `secrets.yaml`
-4. Kompajluj firmware sa ESPHome 2026.3.1 + Python 3.13.13
-5. Flashuj **preko OTA** (OTA password isti kao v9 — prolazi normalno)
-6. Sacekaj reboot — uredjaj ce traziti WiFi ponovo (jednokratno, zbog
-   promjene API auth-a + flash format-a)
+4. Kompajluj firmware (`esphome compile`)
+5. Flashuj **preko OTA** (`esphome upload --device <ip>`, OTA password isti
+   kao v9 — prolazi normalno)
+6. Sacekaj reboot — uredjaj se moze naci brzo na istoj IP (kao 02, 03) ili
+   moze zatraziti WiFi ponovo preko `Sonoff-Recovery-0N` AP-a ako flash
+   format promjena to izazove (jednokratno)
 7. U Homey-ju ukloni stari device (Baldhor app)
 8. Deinstaliraj Baldhor "ESPhome" app sa Homey-ja
 9. Instaliraj "ESPHome Controller" (Ugur Benek)
 10. Add device → Switch driver → IP, port 6053, encryption key
+
+**Status (2026-07-24):** koraci 1-10 zavrseni za sva tri uredjaja (01, 02, 03).
+- 01: kompajliran/flashovan 2026-05-08
+- 02: OTA-ovan 2026-07-24 preko `192.168.50.35`, potvrdjen log (Noise
+  encryption: YES, ESPHome 2026.4.5), verifikovan u Homey-ju
+- 03: OTA-ovan 2026-07-24 preko `192.168.50.25`, verifikovan u Homey-ju
 
 ## Verifikacija nakon flash-a
 
